@@ -4,7 +4,7 @@ import { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import Image from 'next/image';
-import { Home, Users, BarChart3, Calendar, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { Home, Users, BarChart3, Calendar, PanelLeftClose, PanelLeftOpen, LogOut } from 'lucide-react';
 
 const navItems = [
   { href: '/home', label: 'Accueil', icon: Home },
@@ -34,6 +34,12 @@ export function Sidebar() {
       collapsed ? COLLAPSED_W : EXPANDED_W
     );
   }, [collapsed]);
+
+  // Verrouille cet appareil : le code coach sera redemandé.
+  const handleLogout = async () => {
+    await fetch('/api/auth', { method: 'DELETE' }).catch(() => null);
+    window.location.replace('/login');
+  };
 
   const toggleSidebar = () => {
     const newState = !collapsed;
@@ -145,10 +151,18 @@ export function Sidebar() {
               <div className="w-10 h-10 bg-gradient-to-br from-[#00BFFF] to-[#0088cc] rounded-full flex items-center justify-center text-[#0A1628] font-bold text-sm shadow-[0_4px_12px_rgba(0,191,255,0.3)]">
                 EC
               </div>
-              <div>
+              <div className="flex-1 min-w-0">
                 <div className="font-bold text-sm text-[#F5F1E8]">ECOS Club</div>
                 <div className="text-xs text-[rgba(245,241,232,0.55)]">Éguilles</div>
               </div>
+              <button
+                onClick={handleLogout}
+                title="Verrouiller (le code coach sera redemandé)"
+                aria-label="Se déconnecter"
+                className="w-8 h-8 shrink-0 rounded-lg flex items-center justify-center text-[rgba(245,241,232,0.55)] hover:text-red-400 hover:bg-[rgba(239,68,68,0.1)] transition-colors"
+              >
+                <LogOut size={16} />
+              </button>
             </div>
           </div>
         </div>

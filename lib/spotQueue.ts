@@ -170,8 +170,13 @@ export async function flush(): Promise<void> {
         return;
       }
 
-      if (!response.ok && response.status >= 500) {
-        // Panne serveur : même traitement qu'une coupure réseau.
+      /*
+        Panne serveur, ou 401 : le code coach n'est plus reconnu (cookie
+        effacé, code changé). Dans les deux cas la saisie est bonne, c'est
+        l'accès qui manque : on la garde jusqu'à ce qu'il revienne, plutôt
+        que de perdre un spot tiré.
+      */
+      if (!response.ok && (response.status >= 500 || response.status === 401)) {
         entry.attempts += 1;
         persist();
         scheduleRetry(entry.attempts);

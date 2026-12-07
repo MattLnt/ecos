@@ -39,6 +39,14 @@ Copier l'URL de connexion et la mettre dans `.env`:
 DATABASE_URL="postgresql://postgres:PASSWORD@HOST:PORT/DATABASE?schema=public"
 ```
 
+Choisir le code coach qui verrouille l'application (sans lui, personne ne peut entrer) :
+
+```bash
+COACH_CODE="un-code-long-que-vous-seul-connaissez"
+```
+
+En production, ajouter la même variable dans les réglages d'environnement de l'hébergeur. Changer le code déconnecte tous les appareils.
+
 3. **Générer Prisma Client et créer les tables**
 
 ```bash
