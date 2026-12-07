@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { coachCodeError } from '@/lib/coachAuth';
 
 export async function GET(
   request: Request,
@@ -47,7 +48,8 @@ export async function GET(
 }
 
 /**
- * Supprime une session et tout ce qu'elle contient.
+ * Supprime une session et tout ce qu'elle contient. Réservé au coach : le
+ * code coach doit accompagner la demande (en-tête `x-coach-code`).
  *
  * Les `sessionPlayers` et leurs `spotResults` partent en cascade (déclarée
  * dans le schéma), les joueurs eux-mêmes ne sont pas touchés.
@@ -57,6 +59,11 @@ export async function DELETE(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    const denied = await coachCodeError(request);
+    if (denied) {
+      return NextResponse.json({ error: denied.error }, { status: denied.status });
+    }
+
     const params = await context.params;
 
     const session = await prisma.session.findUnique({

@@ -40,6 +40,15 @@ export default function SessionsPage() {
   // Session dont on demande la suppression ; la confirmation passe par une modale
   const [sessionToDelete, setSessionToDelete] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState(false);
+  // Code coach, demandé à chaque suppression ; erreur affichée dans la modale.
+  const [deleteCode, setDeleteCode] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const askDelete = (session: Session | null) => {
+    setSessionToDelete(session);
+    setDeleteCode('');
+    setDeleteError(null);
+  };
 
   useEffect(() => {
     fetchSessions();
@@ -59,12 +68,23 @@ export default function SessionsPage() {
   };
 
   const handleDelete = async () => {
-    if (!sessionToDelete || deleting) return;
+    if (!sessionToDelete || deleting || !deleteCode.trim()) return;
     setDeleting(true);
+    setDeleteError(null);
 
     try {
-      const res = await fetch(`/api/sessions/${sessionToDelete.id}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error('Suppression refusée');
+      const res = await fetch(`/api/sessions/${sessionToDelete.id}`, {
+        method: 'DELETE',
+        // Encodé : un en-tête HTTP n'accepte pas les accents tels quels.
+        headers: { 'x-coach-code': encodeURIComponent(deleteCode.trim()) },
+      });
+      if (!res.ok) {
+        // Code faux ou absent du serveur : on le dit dans la modale, qui reste ouverte.
+        const data = await res.json().catch(() => null);
+        setDeleteError(data?.error ?? 'La session n\'a pas pu être supprimée.');
+        if (res.status === 401) setDeleteCode('');
+        return;
+      }
 
       // On retire la ligne localement plutôt que de recharger : la liste est
       // déjà en mémoire et le serveur vient de confirmer.
@@ -324,7 +344,7 @@ export default function SessionsPage() {
 
                 <button
                   type="button"
-                  onClick={() => setSessionToDelete(session)}
+                  onClick={() => askDelete(session)}
                   className="shrink-0 w-14 mobile:w-11 flex items-center justify-center border-l border-[rgba(0,191,255,0.12)] text-[rgba(245,241,232,0.3)] hover:bg-[rgba(239,68,68,0.12)] hover:text-red-400 active:scale-90 transition-all"
                   aria-label={`Supprimer la session du ${new Date(session.date).toLocaleDateString('fr-FR')}`}
                 >
@@ -340,7 +360,7 @@ export default function SessionsPage() {
       {sessionToDelete && (
         <div
           className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => !deleting && setSessionToDelete(null)}
+          onClick={() => !deleting && askDelete(null)}
           role="dialog"
           aria-modal="true"
           aria-label="Confirmer la suppression"
@@ -385,12 +405,34 @@ export default function SessionsPage() {
               )}
 
               <p className="text-xs text-[rgba(245,241,232,0.45)]">Cette action est définitive.</p>
+
+              {/* Seul le coach peut supprimer : son code est demandé à chaque fois. */}
+              <form
+                onSubmit={(e) => { e.preventDefault(); handleDelete(); }}
+                className="pt-1"
+              >
+                <label htmlFor="coach-code" className="block font-mono text-[10px] uppercase tracking-[0.18em] text-[rgba(245,241,232,0.6)] mb-1.5">
+                  Code coach
+                </label>
+                <input
+                  id="coach-code"
+                  type="password"
+                  autoComplete="off"
+                  autoFocus
+                  value={deleteCode}
+                  onChange={(e) => { setDeleteCode(e.target.value); setDeleteError(null); }}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[rgba(10,22,40,0.8)] border border-[rgba(239,68,68,0.3)] text-[#F5F1E8] tracking-widest focus:outline-none focus:border-red-400"
+                />
+                {deleteError && (
+                  <p role="alert" className="mt-2 text-sm text-red-400">{deleteError}</p>
+                )}
+              </form>
             </div>
 
             <div className="flex gap-3 px-6 py-4 mobile:px-4 bg-[rgba(245,241,232,0.02)] border-t border-[rgba(245,241,232,0.05)]">
               <button
                 type="button"
-                onClick={() => setSessionToDelete(null)}
+                onClick={() => askDelete(null)}
                 disabled={deleting}
                 className="flex-1 px-4 py-3 rounded-xl bg-[rgba(245,241,232,0.08)] text-[#F5F1E8] font-bold text-sm hover:bg-[rgba(245,241,232,0.15)] active:scale-95 transition-all disabled:opacity-50"
               >
@@ -399,7 +441,7 @@ export default function SessionsPage() {
               <button
                 type="button"
                 onClick={handleDelete}
-                disabled={deleting}
+                disabled={deleting || !deleteCode.trim()}
                 className="flex-1 flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-red-500 text-white font-bold text-sm hover:bg-red-600 active:scale-95 transition-all shadow-lg shadow-red-500/30 disabled:opacity-60"
               >
                 {deleting ? (

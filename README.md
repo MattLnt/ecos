@@ -39,13 +39,13 @@ Copier l'URL de connexion et la mettre dans `.env`:
 DATABASE_URL="postgresql://postgres:PASSWORD@HOST:PORT/DATABASE?schema=public"
 ```
 
-Choisir le code coach qui verrouille l'application (sans lui, personne ne peut entrer) :
+Choisir le code coach, demandé pour supprimer une session (l'application reste ouverte à tous) :
 
 ```bash
-COACH_CODE="un-code-long-que-vous-seul-connaissez"
+COACH_CODE="un-code-que-vous-seul-connaissez"
 ```
 
-En production, ajouter la même variable dans les réglages d'environnement de l'hébergeur. Changer le code déconnecte tous les appareils.
+En production, ajouter la même variable dans les réglages d'environnement de l'hébergeur. Sans elle, aucune session ne peut être supprimée.
 
 3. **Générer Prisma Client et créer les tables**
 
