@@ -103,9 +103,10 @@ interface SpotProps {
   showLabels: boolean;
   /** Agrandit pastilles et chiffres quand le terrain est affiché petit (mobile). */
   scale: number;
+  onClick?: () => void;
 }
 
-function Spot({ spot, score, theme, isCurrent, isLF, showNumbers, showLabels, scale }: SpotProps) {
+function Spot({ spot, score, theme, isCurrent, isLF, showNumbers, showLabels, scale, onClick }: SpotProps) {
   const makes = score?.makes;
   const ftMakes = score?.ftMakes;
   const points = score?.points ?? 0;
@@ -136,7 +137,15 @@ function Spot({ spot, score, theme, isCurrent, isLF, showNumbers, showLabels, sc
   else centerText = showNumbers ? String(spot.num) : '';
 
   return (
-    <g transform={`translate(${spot.x}, ${spot.y})`} data-spot-id={spot.id}>
+    <g
+      transform={`translate(${spot.x}, ${spot.y})`}
+      data-spot-id={spot.id}
+      onClick={onClick}
+      style={onClick ? { cursor: 'pointer' } : undefined}
+    >
+      {/* Zone de toucher plus large que la pastille, invisible : au doigt,
+          viser un rond d'un centimètre sur un terrain réduit est trop juste. */}
+      {onClick && <circle r={r * 1.9} fill="transparent" />}
       {(isCurrent || isLF) && (
         <circle r={r} fill="none" stroke={theme.spotFill}
           strokeWidth={(isLF ? 0.4 : 0.25) * scale} className="pulse-ring" />
@@ -186,13 +195,15 @@ export interface CourtProps {
    * réduit, donc on grossit les pastilles pour qu'elles restent lisibles.
    */
   spotScale?: number;
+  /** Appui sur un spot numéroté (pas la pastille des lancers francs). */
+  onSpotClick?: (num: number) => void;
   className?: string;
 }
 
 export function Court({
   spots, theme: themeKey, mode, currentNum, renderStates,
   showLabels = true, showSpotNumbers = true, brand = 'ECOS EGUILLES',
-  spotScale = 1, className = '',
+  spotScale = 1, onSpotClick, className = '',
 }: CourtProps) {
   const theme = COURT_THEMES[themeKey] ?? COURT_THEMES.hardwood;
   const svgRef = useRef<SVGSVGElement>(null);
@@ -256,6 +267,7 @@ export function Court({
               showNumbers={showSpotNumbers}
               showLabels={showLabels}
               scale={spotScale}
+              onClick={!isLF && onSpotClick ? () => onSpotClick((s as { num: number }).num) : undefined}
             />
           );
         })}

@@ -4,12 +4,13 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { Court } from '@/components/shooting/Court';
 import { LF_SPOT } from '@/components/shooting/constants';
-import { Undo2, X, Trophy, ChevronDown, CloudOff, RefreshCw } from 'lucide-react';
+import { Undo2, X, Trophy, ChevronDown, CloudOff, RefreshCw, Flag, Pencil, Check } from 'lucide-react';
 import { useMediaQuery } from '@/lib/useMediaQuery';
 import { useWakeLock } from '@/lib/useWakeLock';
 import { enqueueSpotOp, usePendingSpotCount, useIsOnline } from '@/lib/spotQueue';
 import { GROUP_LABELS, groupKeysOf, groupOf } from '@/lib/groups';
 import type { AnySpot, SpotScore } from '@/components/shooting/types';
+import { isFilled, nextEmptyCell, isGroupComplete, type Cell, type ScoreBook } from '@/lib/scoreSheet';
 
 interface Player {
   id: string;
@@ -67,12 +68,18 @@ interface Session {
  * terrain ne respecte jamais dès qu'il y a plus d'un panier.
  */
 interface GroupState {
-  /** Spot en cours. Égal au nombre de spots = groupe terminé. */
+  /** Spot en cours. Toujours un index valide, même groupe terminé. */
   spotIndex: number;
   /** Index dans l'ordre de passage du groupe. */
   playerIndex: number;
   /** Paniers saisis, en attente des lancers francs. `null` = rien en cours. */
   pendingMakes: number | null;
+  /**
+   * Où reprendre après une correction. Quand on revient sur un spot déjà
+   * saisi pour corriger une erreur, la saisie doit ensuite retomber là où on
+   * en était, pas sur la case vide qui suit la correction.
+   */
+  returnTo: Cell | null;
 }
 
 interface HistoryEntry extends GroupState {
@@ -104,7 +111,7 @@ export default function SessionPage() {
   const [groupStates, setGroupStates] = useState<Record<string, GroupState>>({});
   const [activeGroup, setActiveGroup] = useState<string>(GROUP_LABELS[0]);
 
-  const [scores, setScores] = useState<Record<string, Record<string, SpotScore>>>({});
+  const [scores, setScores] = useState<ScoreBook>({});
 
   const [history, setHistory] = useState<HistoryEntry[]>([]);
 
@@ -115,6 +122,10 @@ export default function SessionPage() {
   const [showQuitModal, setShowQuitModal] = useState(false);
   // Classement : panneau permanent en desktop, feuille glissante en mobile
   const [showRanking, setShowRanking] = useState(false);
+  // Choix du tireur, quand l'ordre de passage n'est pas respecté sur le terrain
+  const [showPlayerPicker, setShowPlayerPicker] = useState(false);
+  // Tous les spots sont saisis : on propose les résultats, ou une dernière correction
+  const [showFinishModal, setShowFinishModal] = useState(false);
 
   const allowLeaveRef = useRef(false);
   /*
@@ -150,17 +161,17 @@ export default function SessionPage() {
   const resumeCursor = (
     groupPlayers: SessionPlayer[],
     spots: Spot[]
-  ): GroupState => {
+  ): Cell | null => {
     for (let spotIndex = 0; spotIndex < spots.length; spotIndex += 1) {
       for (let playerIndex = 0; playerIndex < groupPlayers.length; playerIndex += 1) {
         const saved = groupPlayers[playerIndex].spotResults ?? [];
         const done = saved.some((r) => r.spotNum === spots[spotIndex].num);
-        if (!done) return { spotIndex, playerIndex, pendingMakes: null };
+        if (!done) return { spotIndex, playerIndex };
       }
     }
 
     // Tous les spots du groupe sont remplis : groupe terminé.
-    return { spotIndex: spots.length, playerIndex: 0, pendingMakes: null };
+    return null;
   };
 
   const fetchSession = async () => {
@@ -188,17 +199,26 @@ export default function SessionPage() {
       */
       const keys = groupKeysOf(data.sessionPlayers);
       const initialStates: Record<string, GroupState> = {};
+      const openGroups = new Set<string>();
       keys.forEach((key) => {
         const groupPlayers = (data.sessionPlayers as SessionPlayer[])
           .filter((sp) => groupOf(sp) === key)
           .sort((a, b) => a.shootOrder - b.shootOrder);
-        initialStates[key] = resumeCursor(groupPlayers, spots);
+        const cursor = resumeCursor(groupPlayers, spots);
+        if (cursor) openGroups.add(key);
+        // Groupe terminé : le curseur se pose sur la première case, prête à
+        // être corrigée si besoin.
+        initialStates[key] = {
+          ...(cursor ?? { spotIndex: 0, playerIndex: 0 }),
+          pendingMakes: null,
+          returnTo: null,
+        };
       });
       setGroupStates(initialStates);
       setRankingScope(keys.length > 1 ? 'group' : 'all');
 
       // On ouvre sur un groupe qui a encore des spots à tirer.
-      const firstOpen = keys.find((key) => initialStates[key].spotIndex < spots.length);
+      const firstOpen = keys.find((key) => openGroups.has(key));
       setActiveGroup(firstOpen ?? keys[0] ?? GROUP_LABELS[0]);
 
       // Plus rien à saisir : la session est finie, on va droit aux résultats.
@@ -324,10 +344,26 @@ export default function SessionPage() {
     return map;
   }, [session, groupKeys]);
 
+  /*
+    Un groupe est terminé quand toutes ses cases sont remplies. On le lit dans
+    les scores et non plus dans la position du curseur : depuis qu'on peut
+    choisir le tireur ou revenir sur un spot, le curseur ne suit plus un ordre
+    strict et ne dit plus à lui seul ce qui reste à tirer.
+  */
+  const finishedGroups = useMemo(() => {
+    const done = new Set<string>();
+    if (!session) return done;
+    groupKeys.forEach((key) => {
+      if (isGroupComplete(playersByGroup[key] ?? [], session.court.spotsConfig, scores)) done.add(key);
+    });
+    return done;
+  }, [session, groupKeys, playersByGroup, scores]);
+
   const isGroupFinished = useCallback(
-    (state: GroupState | undefined) => !!state && spotCount > 0 && state.spotIndex >= spotCount,
-    [spotCount]
+    (key: string) => finishedGroups.has(key),
+    [finishedGroups]
   );
+  const allFinished = groupKeys.length > 0 && groupKeys.every((key) => finishedGroups.has(key));
 
   const activeState = groupStates[activeGroup];
   const activeGroupPlayers = useMemo(
@@ -358,6 +394,7 @@ export default function SessionPage() {
         spotIndex: last.spotIndex,
         playerIndex: last.playerIndex,
         pendingMakes: last.pendingMakes,
+        returnTo: last.returnTo,
       },
     }));
 
@@ -411,14 +448,21 @@ export default function SessionPage() {
 
     const state = groupStates[activeGroup];
     if (!state || state.pendingMakes !== null) return;
-    // Groupe arrivé au bout de ses spots : plus rien à saisir.
-    if (state.spotIndex >= session.court.spotsConfig.length) return;
+    if (!session.court.spotsConfig[state.spotIndex]) return;
+
+    /*
+      Une nouvelle saisie commence : le jeton anti double appui de la
+      précédente n'a plus lieu d'être. Sans ça, corriger la case sur laquelle
+      le curseur est resté (dernier spot d'un groupe terminé) serait refusé.
+    */
+    submittedRef.current = null;
 
     setHistory((prev) => [...prev, {
       group: activeGroup,
       spotIndex: state.spotIndex,
       playerIndex: state.playerIndex,
       pendingMakes: null,
+      returnTo: state.returnTo,
       savedScore: null,
     }]);
 
@@ -456,6 +500,7 @@ export default function SessionPage() {
       spotIndex: state.spotIndex,
       playerIndex: state.playerIndex,
       pendingMakes: currentMakes,
+      returnTo: state.returnTo,
       savedScore: {
         sessionPlayerId: currentSessionPlayer.id,
         spotId: currentSpot.id,
@@ -464,13 +509,14 @@ export default function SessionPage() {
       },
     }]);
 
-    setScores((prev) => ({
-      ...prev,
+    const nextScores: ScoreBook = {
+      ...scores,
       [currentSessionPlayer.id]: {
-        ...prev[currentSessionPlayer.id],
+        ...scores[currentSessionPlayer.id],
         [currentSpot.id]: { makes: currentMakes, ftMakes, points },
       },
-    }));
+    };
+    setScores(nextScores);
 
     /*
       La saisie part dans la file, qui l'envoie tout de suite si le réseau
@@ -490,46 +536,110 @@ export default function SessionPage() {
     });
 
     /*
-      Avancement du seul groupe actif : joueur suivant dans l'ordre de passage,
-      puis spot suivant quand tout le groupe a tiré. Les autres groupes gardent
-      leur position.
+      Avancement du seul groupe actif, les autres gardent leur position.
+
+      - Après une correction, on retourne là où on en était.
+      - Sinon, case vide suivante dans la rotation : joueur suivant, puis
+        spot suivant quand tout le groupe a tiré. Les joueurs sautés (absents,
+        passés plus tard) sont repris quand la rotation a fait le tour.
+      - Plus aucune case vide : le curseur reste où il est, le groupe est fini.
     */
-    const nextPlayerIndex = state.playerIndex + 1;
-    const advanced: GroupState =
-      nextPlayerIndex >= groupPlayers.length
-        ? { spotIndex: state.spotIndex + 1, playerIndex: 0, pendingMakes: null }
-        : { spotIndex: state.spotIndex, playerIndex: nextPlayerIndex, pendingMakes: null };
+    const spots = session.court.spotsConfig;
+    const returnTo = state.returnTo;
+    const target =
+      returnTo && !isFilled(nextScores, groupPlayers[returnTo.playerIndex], spots[returnTo.spotIndex])
+        ? returnTo
+        : nextEmptyCell(groupPlayers, spots, nextScores, state);
 
-    const nextStates = { ...groupStates, [activeGroup]: advanced };
-    setGroupStates(nextStates);
+    setGroupStates({
+      ...groupStates,
+      [activeGroup]: {
+        ...(target ?? { spotIndex: state.spotIndex, playerIndex: state.playerIndex }),
+        pendingMakes: null,
+        returnTo: null,
+      },
+    });
 
-    const total = session.court.spotsConfig.length;
-    const finished = (key: string) => (nextStates[key]?.spotIndex ?? 0) >= total;
+    const finishedAfter = (key: string) =>
+      isGroupComplete(playersByGroup[key] ?? [], spots, nextScores);
 
-    // La session ne se termine que quand tous les paniers ont fini leurs spots.
-    if (groupKeys.every(finished)) {
-      allowLeaveRef.current = true;
-      router.push(`/session/${sessionId}/results`);
+    /*
+      Tous les paniers ont fini : on propose les résultats plutôt que d'y
+      partir d'office, pour laisser une chance de corriger le dernier tir.
+      Seulement au moment où ça se termine : une correction faite ensuite ne
+      rouvre pas la fenêtre.
+    */
+    if (groupKeys.every(finishedAfter)) {
+      if (!groupKeys.every((key) => finishedGroups.has(key))) setShowFinishModal(true);
       return;
     }
 
-    // Ce groupe a fini : on bascule sur un panier encore en cours plutôt que
-    // de laisser un écran de saisie inerte à l'appareil posé sur le terrain.
-    if (finished(activeGroup)) {
-      const nextGroup = groupKeys.find((key) => !finished(key));
+    // Ce groupe vient de finir : on bascule sur un panier encore en cours
+    // plutôt que de laisser un écran de saisie inerte à l'appareil posé sur
+    // le terrain.
+    if (!finishedGroups.has(activeGroup) && finishedAfter(activeGroup)) {
+      const nextGroup = groupKeys.find((key) => !finishedAfter(key));
       if (nextGroup) setActiveGroup(nextGroup);
     }
-  }, [session, groupStates, activeGroup, playersByGroup, groupKeys, sessionId, router, scores]);
+  }, [session, groupStates, activeGroup, playersByGroup, groupKeys, sessionId, scores, finishedGroups]);
 
   /*
-    Bascule d'onglet. Un groupe terminé n'est pas sélectionnable : son écran de
-    saisie n'aurait plus de tireur, et son score reste consultable dans le
-    classement.
+    Bascule d'onglet. Un groupe terminé reste sélectionnable : c'est le seul
+    moyen d'y corriger un spot.
   */
   const handleSelectGroup = useCallback((key: string) => {
-    if (isGroupFinished(groupStates[key])) return;
     setActiveGroup(key);
-  }, [groupStates, isGroupFinished]);
+  }, []);
+
+  /*
+    Choix libre de la case à saisir : un autre tireur au même spot (l'ordre
+    de passage n'est pas respecté sur le terrain, un joueur est absent), ou
+    un spot déjà saisi pour corriger une erreur.
+  */
+  const handleSelectCell = useCallback((spotIndex: number, playerIndex: number) => {
+    if (!session) return;
+    const state = groupStates[activeGroup];
+    const players = playersByGroup[activeGroup] ?? [];
+    const spots = session.court.spotsConfig;
+    if (!state || !players[playerIndex] || !spots[spotIndex]) return;
+
+    const sameCell = state.spotIndex === spotIndex && state.playerIndex === playerIndex;
+    if (sameCell && state.pendingMakes === null) return;
+
+    submittedRef.current = null;
+
+    // Des paniers étaient saisis sans les lancers francs : cette saisie est
+    // abandonnée, sa trace dans l'historique aussi.
+    if (state.pendingMakes !== null) {
+      setHistory((prev) => {
+        const last = prev[prev.length - 1];
+        return last && last.group === activeGroup && !last.savedScore ? prev.slice(0, -1) : prev;
+      });
+    }
+
+    /*
+      Aller sur une case déjà remplie, c'est corriger : on retient la case
+      vide qu'on quitte pour y revenir ensuite. Aller sur une case vide, c'est
+      changer l'ordre de passage : la rotation repart de là.
+    */
+    const targetFilled = isFilled(scores, players[playerIndex], spots[spotIndex]);
+    const leavingEmpty = !isFilled(scores, players[state.playerIndex], spots[state.spotIndex]);
+    const returnTo = targetFilled
+      ? state.returnTo ?? (leavingEmpty && !sameCell
+        ? { spotIndex: state.spotIndex, playerIndex: state.playerIndex }
+        : null)
+      : null;
+
+    setGroupStates((prev) => ({
+      ...prev,
+      [activeGroup]: { spotIndex, playerIndex, pendingMakes: null, returnTo },
+    }));
+  }, [session, groupStates, activeGroup, playersByGroup, scores]);
+
+  const handleFinish = () => {
+    allowLeaveRef.current = true;
+    router.push(`/session/${sessionId}/results`);
+  };
 
   /*
     L'écran reste allumé tant que la session tourne : le téléphone est posé au
@@ -549,11 +659,13 @@ export default function SessionPage() {
       const k = e.key;
 
       // Pendant qu'une modale est ouverte, aucune frappe ne doit saisir un score.
-      if (showRanking || showQuitModal) {
+      if (showRanking || showQuitModal || showPlayerPicker || showFinishModal) {
         if (k === 'Escape') {
           e.preventDefault();
           setShowRanking(false);
           setShowQuitModal(false);
+          setShowPlayerPicker(false);
+          setShowFinishModal(false);
         }
         return;
       }
@@ -579,7 +691,7 @@ export default function SessionPage() {
         for (let i = 1; i <= groupKeys.length; i += 1) {
           const index = (((from + step * i) % groupKeys.length) + groupKeys.length) % groupKeys.length;
           const candidate = groupKeys[index];
-          if (!isGroupFinished(groupStates[candidate])) {
+          if (!isGroupFinished(candidate)) {
             setActiveGroup(candidate);
             return;
           }
@@ -597,7 +709,7 @@ export default function SessionPage() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [mode, handleMakes, handleFt, handleUndo, showRanking, showQuitModal,
-      groupKeys, activeGroup, groupStates, isGroupFinished]);
+      showPlayerPicker, showFinishModal, groupKeys, activeGroup, isGroupFinished]);
 
   const spotsToRender = useMemo<AnySpot[]>(() => {
     if (!session) return [];
@@ -633,8 +745,7 @@ export default function SessionPage() {
   if (!session) return null;
 
   /*
-    Replis volontaires. Un groupe terminé n'est pas sélectionnable et la session
-    part sur les résultats dès que tous les groupes ont fini : ces bornes ne
+    Replis volontaires : le curseur est toujours une case valide, ces bornes ne
     servent qu'à garantir qu'aucun rendu intermédiaire ne tombe sur `undefined`.
   */
   const currentSpotIndex = Math.min(activeState?.spotIndex ?? 0, Math.max(spotCount - 1, 0));
@@ -649,6 +760,24 @@ export default function SessionPage() {
   const canUndo = history.length > 0;
   const currentTotal = totals[currentSessionPlayer.id] ?? 0;
   const initials = `${currentPlayer.firstName[0]}${currentPlayer.lastName[0]}`;
+
+  /*
+    Case déjà remplie sous le curseur : la saisie va remplacer l'ancien score.
+    On le dit clairement, une correction ne doit jamais passer inaperçue.
+  */
+  const currentCellScore = scores[currentSessionPlayer.id]?.[currentSpot.id];
+  const isCorrection = currentCellScore?.makes != null && currentCellScore?.ftMakes != null;
+  const activeFinished = isGroupFinished(activeGroup);
+
+  /** Spot terminé par tout le groupe affiché, pour la barre d'avancement. */
+  const spotDoneByGroup = (spot: Spot) =>
+    activeGroupPlayers.length > 0 && activeGroupPlayers.every((sp) => isFilled(scores, sp, spot));
+
+  const handleSpotClick = (num: number) => {
+    if (mode !== 'shooting') return;
+    const spotIndex = session.court.spotsConfig.findIndex((spot) => spot.num === num);
+    if (spotIndex !== -1) handleSelectCell(spotIndex, currentPlayerIndex);
+  };
 
   const hasGroups = groupKeys.length > 1;
 
@@ -687,6 +816,7 @@ export default function SessionPage() {
             </h1>
             <p className="font-mono text-[10px] text-[rgba(245,241,232,0.4)] uppercase tracking-widest truncate">
               {hasGroups && <>Groupe {activeGroup} · </>}
+              {activeFinished && !isCorrection ? 'Terminé · ' : ''}
               Spot {currentSpotIndex + 1} / {spotCount}
               <span className="mobile:hidden">
                 {' '}· Joueur {currentPlayerIndex + 1} / {activeGroupPlayers.length}
@@ -694,8 +824,14 @@ export default function SessionPage() {
             </p>
           </div>
 
-          {/* Joueur courant — desktop (en mobile il est collé au pavé de saisie) */}
-          <div className="flex mobile:hidden items-center gap-3 px-4 py-2 bg-[rgba(0,191,255,0.08)] rounded-full border border-[rgba(0,191,255,0.15)] shrink-0">
+          {/* Joueur courant — desktop (en mobile il est collé au pavé de saisie).
+              Un appui ouvre le choix du tireur. */}
+          <button
+            type="button"
+            onClick={() => setShowPlayerPicker(true)}
+            className="flex mobile:hidden items-center gap-3 px-4 py-2 bg-[rgba(0,191,255,0.08)] rounded-full border border-[rgba(0,191,255,0.15)] shrink-0 hover:border-[#00BFFF] active:scale-95 transition-all"
+            aria-label="Changer de tireur"
+          >
             {currentPlayer.photo ? (
               <img src={currentPlayer.photo} alt="" className="w-8 h-8 rounded-full object-cover ring-2 ring-[#00BFFF]" />
             ) : (
@@ -706,10 +842,11 @@ export default function SessionPage() {
                 {initials}
               </div>
             )}
-            <span className="text-base font-bold text-[#F5F1E8] pr-2">
+            <span className="text-base font-bold text-[#F5F1E8]">
               {currentPlayer.firstName}
             </span>
-          </div>
+            <ChevronDown size={16} className="text-[#00BFFF] -ml-1" />
+          </button>
 
           {/* Score en direct — ouvre la popup de classement */}
           <button
@@ -750,6 +887,18 @@ export default function SessionPage() {
             </div>
           )}
 
+          {/* Tous les spots sont saisis : accès direct aux résultats */}
+          {allFinished && (
+            <button
+              onClick={handleFinish}
+              className="shrink-0 flex items-center gap-1.5 h-10 px-4 mobile:px-3 rounded-xl bg-[#22C55E] text-[#0A1628] text-sm mobile:text-xs font-extrabold active:scale-90 transition-all"
+              aria-label="Voir les résultats"
+            >
+              <Flag size={16} className="shrink-0" />
+              <span>Résultats</span>
+            </button>
+          )}
+
           {/* Annuler */}
           <button
             onClick={handleUndo}
@@ -775,7 +924,7 @@ export default function SessionPage() {
             {groupKeys.map((key) => {
               const state = groupStates[key];
               const players = playersByGroup[key] ?? [];
-              const finished = isGroupFinished(state);
+              const finished = isGroupFinished(key);
               const shooter = players[state?.playerIndex ?? 0]?.player;
               const isActive = key === activeGroup;
 
@@ -783,13 +932,12 @@ export default function SessionPage() {
                 <button
                   key={key}
                   onClick={() => handleSelectGroup(key)}
-                  disabled={finished}
                   aria-current={isActive ? 'true' : undefined}
                   className={`flex-1 min-w-0 flex items-center gap-2 mobile:gap-1.5 px-2.5 mobile:px-1.5 py-2 mobile:py-1.5 rounded-xl border transition-all ${
                     isActive
                       ? 'bg-[rgba(0,191,255,0.18)] border-[#00BFFF] shadow-[0_0_16px_rgba(0,191,255,0.25)]'
                       : finished
-                      ? 'bg-[rgba(245,241,232,0.03)] border-[rgba(245,241,232,0.08)] cursor-default'
+                      ? 'bg-[rgba(34,197,94,0.06)] border-[rgba(34,197,94,0.2)] active:scale-95'
                       : 'bg-[rgba(0,191,255,0.04)] border-[rgba(0,191,255,0.15)] active:scale-95'
                   }`}
                 >
@@ -798,7 +946,7 @@ export default function SessionPage() {
                       isActive
                         ? 'bg-[#00BFFF] text-[#0A1628]'
                         : finished
-                        ? 'bg-[rgba(245,241,232,0.08)] text-[rgba(245,241,232,0.35)]'
+                        ? 'bg-[rgba(34,197,94,0.18)] text-[#22C55E]'
                         : 'bg-[rgba(0,191,255,0.15)] text-[#00BFFF]'
                     }`}
                   >
@@ -807,13 +955,13 @@ export default function SessionPage() {
                   <span className="min-w-0 flex-1 text-left leading-tight">
                     <span
                       className={`block text-xs mobile:text-[11px] font-bold truncate ${
-                        finished ? 'text-[rgba(245,241,232,0.35)]' : 'text-[#F5F1E8]'
+                        finished ? 'text-[#22C55E]' : 'text-[#F5F1E8]'
                       }`}
                     >
                       {finished ? 'Terminé' : shooter?.firstName ?? '—'}
                     </span>
                     <span className="block font-mono text-[9px] text-[rgba(245,241,232,0.4)] truncate mobile:hidden">
-                      {finished ? `${spotCount} spots` : `Spot ${(state?.spotIndex ?? 0) + 1}/${spotCount}`}
+                      {finished ? 'Corriger' : `Spot ${(state?.spotIndex ?? 0) + 1}/${spotCount}`}
                     </span>
                   </span>
                 </button>
@@ -824,14 +972,16 @@ export default function SessionPage() {
 
         {/* Avancement — segments proportionnels, lisibles à toutes les tailles */}
         <div className="mt-3 mobile:mt-1.5 short:mt-1 flex items-center gap-1.5 mobile:gap-[3px]">
-          {session.court.spotsConfig.map((_, idx) => (
+          {session.court.spotsConfig.map((spot, idx) => (
             <div
-              key={idx}
+              key={spot.id}
               className={`flex-1 h-1.5 mobile:h-1 rounded-full transition-all ${
-                idx < currentSpotIndex
+                idx === currentSpotIndex
+                  ? isCorrection
+                    ? 'bg-[#FFB400] shadow-[0_0_8px_rgba(255,180,0,0.7)]'
+                    : 'bg-[#00BFFF] shadow-[0_0_8px_rgba(0,191,255,0.7)]'
+                  : spotDoneByGroup(spot)
                   ? 'bg-[#00BFFF]'
-                  : idx === currentSpotIndex
-                  ? 'bg-[#00BFFF] shadow-[0_0_8px_rgba(0,191,255,0.7)]'
                   : 'bg-[rgba(0,191,255,0.15)]'
               }`}
             />
@@ -853,6 +1003,7 @@ export default function SessionPage() {
             showLabels={false}
             showSpotNumbers={true}
             spotScale={spotScale}
+            onSpotClick={mode === 'shooting' ? handleSpotClick : undefined}
           />
         </div>
 
@@ -862,7 +1013,12 @@ export default function SessionPage() {
           {/* Contexte mobile : joueur · spot · total.
               Collé au pavé pour rester dans le champ de vision au moment de saisir. */}
           <div className="hidden mobile:flex shrink-0 items-center gap-2">
-            <div className="flex items-center gap-2 px-2 py-1.5 bg-[rgba(0,191,255,0.08)] rounded-xl border border-[rgba(0,191,255,0.15)] min-w-0">
+            <button
+              type="button"
+              onClick={() => setShowPlayerPicker(true)}
+              className="flex items-center gap-1.5 px-2 py-1.5 bg-[rgba(0,191,255,0.08)] rounded-xl border border-[rgba(0,191,255,0.25)] min-w-0 active:scale-95 transition-transform"
+              aria-label="Changer de tireur"
+            >
               {currentPlayer.photo ? (
                 <img src={currentPlayer.photo} alt="" className="w-7 h-7 shrink-0 rounded-full object-cover ring-2 ring-[#00BFFF]" />
               ) : (
@@ -876,11 +1032,16 @@ export default function SessionPage() {
               <span className="text-[13px] font-bold text-[#F5F1E8] truncate max-w-[84px]">
                 {currentPlayer.firstName}
               </span>
-            </div>
+              <ChevronDown size={14} className="shrink-0 text-[#00BFFF]" />
+            </button>
 
             <div className="flex-1 min-w-0 text-right">
-              <div className="font-mono text-[10px] text-[rgba(245,241,232,0.45)] uppercase tracking-[0.14em] leading-tight truncate">
-                {mode === 'validating' ? 'Lancers francs' : currentSpot.sub}
+              <div className={`font-mono text-[10px] uppercase tracking-[0.14em] leading-tight truncate ${
+                isCorrection ? 'text-[#FFB400] font-bold' : 'text-[rgba(245,241,232,0.45)]'
+              }`}>
+                {isCorrection
+                  ? `Correction · avant ${currentCellScore.points} pts`
+                  : mode === 'validating' ? 'Lancers francs' : currentSpot.sub}
               </div>
               <div className="text-sm font-extrabold text-[#F5F1E8] leading-tight truncate">
                 {mode === 'validating' ? `${currentMakes} / 10` : currentSpot.label}
@@ -904,6 +1065,12 @@ export default function SessionPage() {
               <div className="font-mono text-[10px] text-[rgba(245,241,232,0.4)] uppercase tracking-[0.2em] mb-2">
                 {mode === 'validating' ? 'Validation · Lancers Francs' : currentSpot.sub}
               </div>
+              {isCorrection && (
+                <div className="inline-flex items-center gap-1.5 mb-2 px-2 py-1 rounded-md bg-[rgba(255,180,0,0.12)] border border-[rgba(255,180,0,0.3)] font-mono text-[10px] font-bold uppercase tracking-wider text-[#FFB400]">
+                  <Pencil size={11} />
+                  Correction · avant {currentCellScore.makes}/10 × {currentCellScore.ftMakes} = {currentCellScore.points} pts
+                </div>
+              )}
               <div className="text-3xl font-extrabold text-[#F5F1E8] tracking-tight">
                 {mode === 'validating' ? `${currentMakes} / 10` : currentSpot.label}
               </div>
@@ -1131,6 +1298,137 @@ export default function SessionPage() {
         </div>
       )}
 
+      {/* ============ CHOIX DU TIREUR ============
+          Feuille glissante en mobile, modale en desktop. L'ordre de passage
+          tiré au sort reste la règle ; ceci sert quand le terrain ne la suit
+          pas : un joueur absent, un autre qui passe avant son tour. */}
+      {showPlayerPicker && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 mobile:items-end mobile:p-0"
+          onClick={() => setShowPlayerPicker(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Choisir le tireur"
+        >
+          <div
+            className="w-full max-w-md bg-[#0d1f38] border border-[rgba(0,191,255,0.25)] rounded-2xl max-h-[85dvh] flex flex-col overflow-hidden animate-in fade-in slide-in-from-bottom-4 duration-200 mobile:max-w-none mobile:max-h-[80dvh] mobile:rounded-b-none mobile:rounded-t-3xl mobile:border-x-0 mobile:border-b-0 mobile:pb-safe-b"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="shrink-0 flex items-center justify-between gap-3 px-5 pt-4 pb-3 border-b border-[rgba(0,191,255,0.12)]">
+              <div className="min-w-0">
+                <h2 className="text-base font-bold text-[#F5F1E8] truncate">Qui tire ?</h2>
+                <p className="font-mono text-[10px] uppercase tracking-[0.16em] text-[rgba(245,241,232,0.5)] truncate">
+                  {hasGroups && <>Groupe {activeGroup} · </>}
+                  Spot {currentSpotIndex + 1} · {currentSpot.label} {currentSpot.sub}
+                </p>
+              </div>
+              <button
+                onClick={() => setShowPlayerPicker(false)}
+                className="w-9 h-9 shrink-0 flex items-center justify-center rounded-lg bg-[rgba(245,241,232,0.06)] text-[rgba(245,241,232,0.6)] hover:bg-[rgba(245,241,232,0.12)] active:scale-90 transition-all"
+                aria-label="Fermer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 scroll-area px-4 py-3 space-y-2">
+              {activeGroupPlayers.map((sp, idx) => {
+                const isCurrent = idx === currentPlayerIndex;
+                const atSpot = scores[sp.id]?.[currentSpot.id];
+                const doneHere = isFilled(scores, sp, currentSpot);
+                const doneCount = session.court.spotsConfig.filter((spot) => isFilled(scores, sp, spot)).length;
+
+                return (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    onClick={() => {
+                      handleSelectCell(currentSpotIndex, idx);
+                      setShowPlayerPicker(false);
+                    }}
+                    className={`w-full flex items-center gap-3 px-3 py-3 rounded-xl border text-left active:scale-[0.98] transition-all ${
+                      isCurrent
+                        ? 'bg-[rgba(0,191,255,0.15)] border-[#00BFFF]'
+                        : 'bg-[rgba(0,191,255,0.04)] border-[rgba(0,191,255,0.12)] hover:border-[rgba(0,191,255,0.4)]'
+                    }`}
+                  >
+                    <span className="font-mono text-xs font-bold text-[rgba(245,241,232,0.45)] w-4 shrink-0">
+                      {idx + 1}
+                    </span>
+                    {sp.player.photo ? (
+                      <img src={sp.player.photo} alt="" className="w-9 h-9 shrink-0 rounded-full object-cover" />
+                    ) : (
+                      <div
+                        className="w-9 h-9 shrink-0 rounded-full flex items-center justify-center text-[11px] font-bold text-[#0A1628]"
+                        style={{ backgroundColor: sp.player.avatar }}
+                      >
+                        {sp.player.firstName[0]}{sp.player.lastName[0]}
+                      </div>
+                    )}
+                    <span className="flex-1 min-w-0">
+                      <span className={`block text-sm font-bold truncate ${isCurrent ? 'text-[#00BFFF]' : 'text-[#F5F1E8]'}`}>
+                        {sp.player.firstName} {sp.player.lastName}
+                      </span>
+                      <span className="block font-mono text-[10px] text-[rgba(245,241,232,0.5)]">
+                        {doneCount}/{spotCount} spots · {totals[sp.id] ?? 0} pts
+                      </span>
+                    </span>
+                    {doneHere && atSpot ? (
+                      <span className="shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg bg-[rgba(34,197,94,0.12)] font-mono text-xs font-bold text-[#22C55E]">
+                        <Check size={12} />
+                        {atSpot.points} pts
+                      </span>
+                    ) : (
+                      <span className="shrink-0 px-2 py-1 rounded-lg bg-[rgba(0,191,255,0.1)] font-mono text-[10px] font-bold uppercase tracking-wider text-[#00BFFF]">
+                        {isCurrent ? 'En cours' : 'À tirer'}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <p className="shrink-0 px-5 py-3 border-t border-[rgba(0,191,255,0.08)] text-xs text-[rgba(245,241,232,0.6)] leading-relaxed">
+              <Pencil size={12} className="inline -mt-0.5 mr-1 text-[#FFB400]" />
+              Pour corriger une erreur, choisissez le joueur, puis touchez le spot sur le terrain.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* ============ FIN DE SÉANCE ============ */}
+      {showFinishModal && (
+        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4" role="dialog" aria-modal="true">
+          <div className="bg-[#0A1628] border border-[rgba(34,197,94,0.35)] rounded-2xl w-full max-w-md overflow-hidden">
+            <div className="px-6 py-6 mobile:px-4 text-center">
+              <div className="w-14 h-14 mx-auto mb-3 rounded-full bg-[rgba(34,197,94,0.15)] flex items-center justify-center">
+                <Flag size={26} className="text-[#22C55E]" />
+              </div>
+              <h2 className="text-xl font-bold text-[#F5F1E8]">Tous les spots sont saisis</h2>
+              <p className="text-sm text-[rgba(245,241,232,0.6)] mt-1">
+                Une erreur à corriger avant de clôturer ? Vous pouvez encore revenir sur n&apos;importe quel spot.
+              </p>
+            </div>
+            <div className="flex gap-3 px-6 py-4 mobile:px-4 bg-[rgba(245,241,232,0.02)] border-t border-[rgba(245,241,232,0.05)]">
+              <button
+                onClick={() => setShowFinishModal(false)}
+                className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-[rgba(245,241,232,0.08)] text-[#F5F1E8] rounded-xl font-bold text-sm hover:bg-[rgba(245,241,232,0.15)] active:scale-95 transition-all"
+              >
+                <Pencil size={15} />
+                <span>Corriger</span>
+              </button>
+              <button
+                onClick={handleFinish}
+                className="flex-1 flex items-center justify-center gap-2 px-4 py-3 bg-[#22C55E] text-[#0A1628] rounded-xl font-extrabold text-sm active:scale-95 transition-all"
+              >
+                <Trophy size={16} />
+                <span>Résultats</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ============ MODAL QUITTER ============ */}
       {showQuitModal && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
@@ -1155,6 +1453,22 @@ export default function SessionPage() {
               <p className="text-sm text-[#F5F1E8]">
                 Vous êtes sur le point de quitter la session en cours. Tout ce qui a été saisi est sauvegardé : vous la retrouverez dans la liste des sessions, en cours, et elle reprendra exactement où vous l&apos;avez laissée.
               </p>
+              {/* Séance écourtée (blessure, fin d'entraînement) : on clôture
+                  avec ce qui a été tiré, sans attendre les spots manquants. */}
+              {!allFinished && (
+                <button
+                  onClick={handleFinish}
+                  className="mt-4 w-full flex items-center justify-center gap-2 px-4 py-3 rounded-xl border border-[rgba(34,197,94,0.35)] bg-[rgba(34,197,94,0.08)] text-[#22C55E] font-bold text-sm active:scale-95 transition-all"
+                >
+                  <Flag size={16} />
+                  <span>Terminer la séance maintenant</span>
+                </button>
+              )}
+              {!allFinished && (
+                <p className="mt-2 text-xs text-center text-[rgba(245,241,232,0.5)]">
+                  Les spots non tirés ne compteront pas.
+                </p>
+              )}
             </div>
 
             <div className="shrink-0 flex gap-3 px-6 py-4 mobile:px-4 bg-[rgba(245,241,232,0.02)] border-t border-[rgba(245,241,232,0.05)]">
