@@ -63,6 +63,11 @@ model SessionPlayer {
   // persisté : un rechargement de la page ne doit pas rebattre les cartes au
   // milieu de l'entraînement.
   shootOrder  Int      @default(0)
+
+  // Joueur arrêté en cours de séance (blessure, départ) : il sort de la
+  // rotation, ses spots déjà tirés comptent, les autres restent vides.
+  // `null` = joueur allé au bout, ou toujours en jeu.
+  stoppedAt   DateTime?
   
   spotResults SpotResult[]
   

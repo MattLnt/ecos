@@ -30,6 +30,8 @@ interface SessionPlayer {
   spotResults: SpotResult[];
   group: string | null;
   shootOrder: number;
+  /** Arrêté en cours de séance : ses spots non tirés ne comptent pas. */
+  stoppedAt?: string | null;
 }
 
 interface Session {
@@ -304,6 +306,7 @@ export default function ResultsPage() {
                     <div className="font-mono text-xs mobile:text-[10px] text-[rgba(245,241,232,0.4)] truncate">
                       {hasGroups && <>Groupe {groupOf(sp)} · </>}
                       {sp.spotResults.length} spots complétés
+                      {sp.stoppedAt && <span className="text-red-400"> · arrêté en cours de séance</span>}
                     </div>
                   </div>
 

@@ -4,13 +4,13 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { Court } from '@/components/shooting/Court';
 import { LF_SPOT } from '@/components/shooting/constants';
-import { Undo2, X, Trophy, ChevronDown, CloudOff, RefreshCw, Flag, Pencil, Check } from 'lucide-react';
+import { Undo2, X, Trophy, ChevronDown, CloudOff, RefreshCw, Flag, Pencil, Check, UserX, Play, UserPlus } from 'lucide-react';
 import { useMediaQuery } from '@/lib/useMediaQuery';
 import { useWakeLock } from '@/lib/useWakeLock';
 import { enqueueSpotOp, usePendingSpotCount, useIsOnline } from '@/lib/spotQueue';
 import { GROUP_LABELS, groupKeysOf, groupOf } from '@/lib/groups';
 import type { AnySpot, SpotScore } from '@/components/shooting/types';
-import { isFilled, nextEmptyCell, isGroupComplete, type Cell, type ScoreBook } from '@/lib/scoreSheet';
+import { isFilled, isOpen, nextEmptyCell, isGroupComplete, type Cell, type ScoreBook, type StoppedSet } from '@/lib/scoreSheet';
 
 interface Player {
   id: string;
@@ -36,6 +36,8 @@ interface SessionPlayer {
   shootOrder: number;
   /** Spots déjà enregistrés, pour reprendre une session interrompue. */
   spotResults?: SavedSpotResult[];
+  /** Arrêté en cours de séance (blessure, départ) : sorti de la rotation. */
+  stoppedAt?: string | null;
 }
 
 interface Spot {
@@ -112,6 +114,16 @@ export default function SessionPage() {
   const [activeGroup, setActiveGroup] = useState<string>(GROUP_LABELS[0]);
 
   const [scores, setScores] = useState<ScoreBook>({});
+  // Joueurs arrêtés en cours de séance (ids de SessionPlayer).
+  const [stopped, setStopped] = useState<StoppedSet>(new Set());
+  // Joueur dont on confirme l'arrêt ou le retrait dans la liste des tireurs.
+  const [confirmStopId, setConfirmStopId] = useState<string | null>(null);
+  // Ajout d'un joueur en cours de séance : joueurs du club, groupe visé.
+  const [addOpen, setAddOpen] = useState(false);
+  const [clubPlayers, setClubPlayers] = useState<Player[] | null>(null);
+  const [addGroup, setAddGroup] = useState<string | null>(null);
+  const [addingId, setAddingId] = useState<string | null>(null);
+  const [addError, setAddError] = useState<string | null>(null);
 
   const [history, setHistory] = useState<HistoryEntry[]>([]);
 
@@ -164,6 +176,8 @@ export default function SessionPage() {
   ): Cell | null => {
     for (let spotIndex = 0; spotIndex < spots.length; spotIndex += 1) {
       for (let playerIndex = 0; playerIndex < groupPlayers.length; playerIndex += 1) {
+        // Un joueur arrêté n'a plus rien à tirer.
+        if (groupPlayers[playerIndex].stoppedAt) continue;
         const saved = groupPlayers[playerIndex].spotResults ?? [];
         const done = saved.some((r) => r.spotNum === spots[spotIndex].num);
         if (!done) return { spotIndex, playerIndex };
@@ -248,6 +262,9 @@ export default function SessionPage() {
         });
       });
       setScores(initialScores);
+      setStopped(new Set(
+        (data.sessionPlayers as SessionPlayer[]).filter((sp) => sp.stoppedAt).map((sp) => sp.id)
+      ));
     } catch (error) {
       console.error('Erreur fetch session:', error);
       alert('Session introuvable');
@@ -354,10 +371,44 @@ export default function SessionPage() {
     const done = new Set<string>();
     if (!session) return done;
     groupKeys.forEach((key) => {
-      if (isGroupComplete(playersByGroup[key] ?? [], session.court.spotsConfig, scores)) done.add(key);
+      if (isGroupComplete(playersByGroup[key] ?? [], session.court.spotsConfig, scores, stopped)) done.add(key);
     });
     return done;
-  }, [session, groupKeys, playersByGroup, scores]);
+  }, [session, groupKeys, playersByGroup, scores, stopped]);
+
+  /*
+    Après une saisie ou l'arrêt d'un joueur : la séance est-elle finie, ou ce
+    groupe-ci ?
+
+    - Tous les paniers ont fini : on propose les résultats plutôt que d'y
+      partir d'office, pour laisser une chance de corriger le dernier tir.
+      Seulement au moment où ça se termine : une correction faite ensuite ne
+      rouvre pas la fenêtre.
+    - Ce groupe vient de finir : on bascule sur un panier encore en cours
+      plutôt que de laisser un écran de saisie inerte à l'appareil posé sur
+      le terrain.
+  */
+  const announceCompletion = useCallback((
+    nextScores: ScoreBook,
+    nextStopped: StoppedSet,
+    // Après un retrait, les groupes ne sont plus ceux du dernier rendu.
+    groups: Record<string, SessionPlayer[]> = playersByGroup
+  ) => {
+    if (!session) return;
+    const keys = groupKeys.filter((key) => (groups[key] ?? []).length > 0);
+    const finishedAfter = (key: string) =>
+      isGroupComplete(groups[key] ?? [], session.court.spotsConfig, nextScores, nextStopped);
+
+    if (keys.length > 0 && keys.every(finishedAfter)) {
+      if (!keys.every((key) => finishedGroups.has(key))) setShowFinishModal(true);
+      return;
+    }
+
+    if (!finishedGroups.has(activeGroup) && keys.includes(activeGroup) && finishedAfter(activeGroup)) {
+      const nextGroup = keys.find((key) => !finishedAfter(key));
+      if (nextGroup) setActiveGroup(nextGroup);
+    }
+  }, [session, playersByGroup, groupKeys, finishedGroups, activeGroup]);
 
   const isGroupFinished = useCallback(
     (key: string) => finishedGroups.has(key),
@@ -547,9 +598,9 @@ export default function SessionPage() {
     const spots = session.court.spotsConfig;
     const returnTo = state.returnTo;
     const target =
-      returnTo && !isFilled(nextScores, groupPlayers[returnTo.playerIndex], spots[returnTo.spotIndex])
+      returnTo && isOpen(nextScores, groupPlayers[returnTo.playerIndex], spots[returnTo.spotIndex], stopped)
         ? returnTo
-        : nextEmptyCell(groupPlayers, spots, nextScores, state);
+        : nextEmptyCell(groupPlayers, spots, nextScores, state, stopped);
 
     setGroupStates({
       ...groupStates,
@@ -560,28 +611,173 @@ export default function SessionPage() {
       },
     });
 
-    const finishedAfter = (key: string) =>
-      isGroupComplete(playersByGroup[key] ?? [], spots, nextScores);
+    announceCompletion(nextScores, stopped);
+  }, [session, groupStates, activeGroup, playersByGroup, sessionId, scores, stopped, announceCompletion]);
 
+  /*
+    Arrêter un joueur en cours de séance (blessure, départ), ou le remettre
+    dans la rotation. Ses spots tirés restent acquis, les autres ne comptent
+    pas. S'il était le tireur attendu, la main passe au suivant.
+  */
+  const handleToggleStop = useCallback((sessionPlayerId: string) => {
+    if (!session) return;
+    const stopping = !stopped.has(sessionPlayerId);
+    const nextStopped = new Set(stopped);
+    if (stopping) nextStopped.add(sessionPlayerId);
+    else nextStopped.delete(sessionPlayerId);
+    setStopped(nextStopped);
+    setConfirmStopId(null);
+
+    enqueueSpotOp({ kind: 'stop', sessionId, sessionPlayerId, stopped: stopping });
+
+    if (!stopping) return;
+
+    const spots = session.court.spotsConfig;
+    const players = playersByGroup[activeGroup] ?? [];
+    const state = groupStates[activeGroup];
+    const shooter = state && players[state.playerIndex];
+
+    // Le tireur attendu vient d'être arrêté : on passe au suivant.
+    if (state && shooter?.id === sessionPlayerId && !isFilled(scores, shooter, spots[state.spotIndex])) {
+      if (state.pendingMakes !== null) {
+        setHistory((prev) => {
+          const last = prev[prev.length - 1];
+          return last && last.group === activeGroup && !last.savedScore ? prev.slice(0, -1) : prev;
+        });
+      }
+      submittedRef.current = null;
+      const target = nextEmptyCell(players, spots, scores, state, nextStopped);
+      setGroupStates((prev) => ({
+        ...prev,
+        [activeGroup]: {
+          ...(target ?? { spotIndex: state.spotIndex, playerIndex: state.playerIndex }),
+          pendingMakes: null,
+          returnTo: null,
+        },
+      }));
+    }
+
+    announceCompletion(scores, nextStopped);
+  }, [session, stopped, sessionId, playersByGroup, activeGroup, groupStates, scores, announceCompletion]);
+
+  /*
+    Retirer un joueur de la séance : absent alors que la séance était prévue
+    avec lui, ou ajouté par erreur. Contrairement à l'arrêt, il disparaît
+    complètement, ses éventuels spots avec lui.
+  */
+  const handleRemovePlayer = useCallback((sessionPlayerId: string) => {
+    if (!session || session.sessionPlayers.length <= 1) return;
+    const removed = session.sessionPlayers.find((sp) => sp.id === sessionPlayerId);
+    if (!removed) return;
+
+    const key = groupOf(removed);
+    const spots = session.court.spotsConfig;
+    const oldPlayers = playersByGroup[key] ?? [];
+    const removedIndex = oldPlayers.findIndex((sp) => sp.id === sessionPlayerId);
+    const newPlayers = oldPlayers.filter((sp) => sp.id !== sessionPlayerId);
+    const nextGroups = { ...playersByGroup, [key]: newPlayers };
+
+    const nextScores = { ...scores };
+    delete nextScores[sessionPlayerId];
+    const nextStopped = new Set(stopped);
+    nextStopped.delete(sessionPlayerId);
+
+    enqueueSpotOp({ kind: 'remove', sessionId, sessionPlayerId });
+
+    setSession({
+      ...session,
+      sessionPlayers: session.sessionPlayers.filter((sp) => sp.id !== sessionPlayerId),
+    });
+    setScores(nextScores);
+    setStopped(nextStopped);
+    setConfirmStopId(null);
+    submittedRef.current = null;
     /*
-      Tous les paniers ont fini : on propose les résultats plutôt que d'y
-      partir d'office, pour laisser une chance de corriger le dernier tir.
-      Seulement au moment où ça se termine : une correction faite ensuite ne
-      rouvre pas la fenêtre.
+      L'historique du groupe désigne les joueurs par leur rang dans l'ordre
+      de passage, que le retrait décale : un « Retour » viserait le mauvais
+      joueur. On l'oublie pour ce groupe.
     */
-    if (groupKeys.every(finishedAfter)) {
-      if (!groupKeys.every((key) => finishedGroups.has(key))) setShowFinishModal(true);
-      return;
+    setHistory((prev) => prev.filter((entry) => entry.group !== key));
+
+    if (newPlayers.length === 0) {
+      // Dernier joueur du groupe : le groupe disparaît.
+      setGroupStates((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      if (activeGroup === key) {
+        const other = groupKeys.find((k) => k !== key);
+        if (other) setActiveGroup(other);
+      }
+    } else {
+      const state = groupStates[key];
+      let cursor: Cell = { spotIndex: state.spotIndex, playerIndex: state.playerIndex };
+      if (removedIndex < state.playerIndex) {
+        cursor = { spotIndex: state.spotIndex, playerIndex: state.playerIndex - 1 };
+      } else if (removedIndex === state.playerIndex) {
+        // C'était lui le tireur attendu : la main passe à celui qui le suivait.
+        let candidate: Cell = { spotIndex: state.spotIndex, playerIndex: removedIndex };
+        if (candidate.playerIndex >= newPlayers.length) {
+          candidate = { spotIndex: (state.spotIndex + 1) % spots.length, playerIndex: 0 };
+        }
+        cursor = isOpen(nextScores, newPlayers[candidate.playerIndex], spots[candidate.spotIndex], nextStopped)
+          ? candidate
+          : nextEmptyCell(newPlayers, spots, nextScores, candidate, nextStopped) ?? candidate;
+      }
+      setGroupStates((prev) => ({
+        ...prev,
+        [key]: { ...cursor, pendingMakes: null, returnTo: null },
+      }));
     }
 
-    // Ce groupe vient de finir : on bascule sur un panier encore en cours
-    // plutôt que de laisser un écran de saisie inerte à l'appareil posé sur
-    // le terrain.
-    if (!finishedGroups.has(activeGroup) && finishedAfter(activeGroup)) {
-      const nextGroup = groupKeys.find((key) => !finishedAfter(key));
-      if (nextGroup) setActiveGroup(nextGroup);
+    announceCompletion(nextScores, nextStopped, nextGroups);
+  }, [session, playersByGroup, scores, stopped, sessionId, activeGroup, groupKeys, groupStates, announceCompletion]);
+
+  /*
+    Ajouter un joueur en cours de séance : un retardataire, un oubli. Il
+    passe en dernier dans l'ordre de son groupe et entre dans la rotation au
+    spot en cours ; les spots déjà passés lui sont proposés en fin de tour.
+
+    Contrairement aux tirs, l'ajout attend le serveur : c'est lui qui crée le
+    joueur de séance et son identifiant.
+  */
+  const handleAddPlayer = useCallback(async (playerId: string, group: string) => {
+    if (!session) return false;
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}/players`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId, group }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const added: SessionPlayer = await res.json();
+
+      const empty: Record<string, SpotScore> = {};
+      session.court.spotsConfig.forEach((spot) => {
+        empty[spot.id] = { makes: null, ftMakes: null, points: 0 };
+      });
+
+      setSession((prev) => prev && { ...prev, sessionPlayers: [...prev.sessionPlayers, added] });
+      setScores((prev) => ({ ...prev, [added.id]: empty }));
+
+      // Groupe déjà fini : le curseur était posé sur une case pleine, on
+      // l'amène sur le nouveau venu.
+      const key = groupOf(added);
+      if (finishedGroups.has(key)) {
+        const newIndex = (playersByGroup[key] ?? []).length;
+        setGroupStates((prev) => ({
+          ...prev,
+          [key]: { spotIndex: 0, playerIndex: newIndex, pendingMakes: null, returnTo: null },
+        }));
+      }
+      setActiveGroup(key);
+      return true;
+    } catch (error) {
+      console.error('Erreur ajout joueur:', error);
+      return false;
     }
-  }, [session, groupStates, activeGroup, playersByGroup, groupKeys, sessionId, scores, finishedGroups]);
+  }, [session, sessionId, finishedGroups, playersByGroup]);
 
   /*
     Bascule d'onglet. Un groupe terminé reste sélectionnable : c'est le seul
@@ -771,7 +967,7 @@ export default function SessionPage() {
 
   /** Spot terminé par tout le groupe affiché, pour la barre d'avancement. */
   const spotDoneByGroup = (spot: Spot) =>
-    activeGroupPlayers.length > 0 && activeGroupPlayers.every((sp) => isFilled(scores, sp, spot));
+    activeGroupPlayers.length > 0 && activeGroupPlayers.every((sp) => !isOpen(scores, sp, spot, stopped));
 
   const handleSpotClick = (num: number) => {
     if (mode !== 'shooting') return;
@@ -780,6 +976,34 @@ export default function SessionPage() {
   };
 
   const hasGroups = groupKeys.length > 1;
+
+  // Joueurs du club qui ne sont pas encore dans la séance.
+  const inSession = new Set(session.sessionPlayers.map((sp) => sp.playerId));
+  const availablePlayers = (clubPlayers ?? []).filter((p) => !inSession.has(p.id));
+
+  const openAddPlayer = async () => {
+    setAddOpen(true);
+    setAddError(null);
+    setAddGroup(activeGroup);
+    if (clubPlayers !== null) return;
+    try {
+      const res = await fetch('/api/joueurs');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setClubPlayers(await res.json());
+    } catch {
+      setClubPlayers([]);
+      setAddError('Impossible de charger les joueurs (réseau ?).');
+    }
+  };
+
+  const addPlayer = async (playerId: string) => {
+    setAddingId(playerId);
+    setAddError(null);
+    const ok = await handleAddPlayer(playerId, addGroup ?? activeGroup);
+    setAddingId(null);
+    if (ok) setAddOpen(false);
+    else setAddError("L'ajout a échoué. Vérifiez la connexion et réessayez.");
+  };
 
   // Classement : le groupe affiché seul, ou toute la session.
   const rankingPlayers = rankingScope === 'group' && hasGroups
@@ -1305,7 +1529,7 @@ export default function SessionPage() {
       {showPlayerPicker && (
         <div
           className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 mobile:items-end mobile:p-0"
-          onClick={() => setShowPlayerPicker(false)}
+          onClick={() => { setShowPlayerPicker(false); setConfirmStopId(null); }}
           role="dialog"
           aria-modal="true"
           aria-label="Choisir le tireur"
@@ -1323,7 +1547,7 @@ export default function SessionPage() {
                 </p>
               </div>
               <button
-                onClick={() => setShowPlayerPicker(false)}
+                onClick={() => { setShowPlayerPicker(false); setConfirmStopId(null); }}
                 className="w-9 h-9 shrink-0 flex items-center justify-center rounded-lg bg-[rgba(245,241,232,0.06)] text-[rgba(245,241,232,0.6)] hover:bg-[rgba(245,241,232,0.12)] active:scale-90 transition-all"
                 aria-label="Fermer"
               >
@@ -1337,60 +1561,234 @@ export default function SessionPage() {
                 const atSpot = scores[sp.id]?.[currentSpot.id];
                 const doneHere = isFilled(scores, sp, currentSpot);
                 const doneCount = session.court.spotsConfig.filter((spot) => isFilled(scores, sp, spot)).length;
+                const isStopped = stopped.has(sp.id);
+
+                // Arrêter un joueur se confirme : un appui de travers au bord
+                // du terrain ne doit pas le sortir de la séance.
+                /*
+                  Deux façons de sortir un joueur, confirmées : un appui de
+                  travers au bord du terrain ne doit pas le faire disparaître.
+                  - Arrêter : blessé, parti. Ses spots tirés comptent.
+                  - Retirer : absent. Il disparaît de la séance, ses spots aussi.
+                */
+                if (confirmStopId === sp.id) {
+                  const canRemove = session.sessionPlayers.length > 1;
+                  return (
+                    <div
+                      key={sp.id}
+                      className="w-full px-3 py-3 rounded-xl border border-[rgba(239,68,68,0.4)] bg-[rgba(239,68,68,0.08)]"
+                    >
+                      <p className="text-sm font-bold text-[#F5F1E8]">
+                        {doneCount === 0
+                          ? `Retirer ${sp.player.firstName} de la séance ?`
+                          : `${sp.player.firstName} quitte la séance ?`}
+                      </p>
+                      <p className="text-xs text-[rgba(245,241,232,0.6)] mt-0.5">
+                        {doneCount === 0
+                          ? "Il n'a encore rien tiré : il disparaît simplement de la séance."
+                          : `Arrêter garde ses ${doneCount} spots tirés. Retirer efface tout, comme s'il n'était pas venu.`}
+                      </p>
+                      <div className="flex gap-2 mt-3">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmStopId(null)}
+                          className="flex-1 py-2.5 rounded-lg bg-[rgba(245,241,232,0.08)] text-[#F5F1E8] text-sm font-bold active:scale-95 transition-all"
+                        >
+                          Annuler
+                        </button>
+                        {doneCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleStop(sp.id)}
+                            className="flex-1 py-2.5 rounded-lg bg-[#FFB400] text-[#0A1628] text-sm font-bold active:scale-95 transition-all"
+                          >
+                            Arrêter
+                          </button>
+                        )}
+                        {canRemove && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePlayer(sp.id)}
+                            className="flex-1 py-2.5 rounded-lg bg-red-500 text-white text-sm font-bold active:scale-95 transition-all"
+                          >
+                            Retirer
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
 
                 return (
-                  <button
+                  <div
                     key={sp.id}
-                    type="button"
-                    onClick={() => {
-                      handleSelectCell(currentSpotIndex, idx);
-                      setShowPlayerPicker(false);
-                    }}
-                    className={`w-full flex items-center gap-3 px-3 py-3 rounded-xl border text-left active:scale-[0.98] transition-all ${
+                    className={`w-full flex items-stretch rounded-xl border overflow-hidden transition-all ${
                       isCurrent
                         ? 'bg-[rgba(0,191,255,0.15)] border-[#00BFFF]'
+                        : isStopped
+                        ? 'bg-[rgba(245,241,232,0.02)] border-[rgba(245,241,232,0.08)]'
                         : 'bg-[rgba(0,191,255,0.04)] border-[rgba(0,191,255,0.12)] hover:border-[rgba(0,191,255,0.4)]'
                     }`}
                   >
-                    <span className="font-mono text-xs font-bold text-[rgba(245,241,232,0.45)] w-4 shrink-0">
-                      {idx + 1}
-                    </span>
-                    {sp.player.photo ? (
-                      <img src={sp.player.photo} alt="" className="w-9 h-9 shrink-0 rounded-full object-cover" />
-                    ) : (
-                      <div
-                        className="w-9 h-9 shrink-0 rounded-full flex items-center justify-center text-[11px] font-bold text-[#0A1628]"
-                        style={{ backgroundColor: sp.player.avatar }}
-                      >
-                        {sp.player.firstName[0]}{sp.player.lastName[0]}
-                      </div>
-                    )}
-                    <span className="flex-1 min-w-0">
-                      <span className={`block text-sm font-bold truncate ${isCurrent ? 'text-[#00BFFF]' : 'text-[#F5F1E8]'}`}>
-                        {sp.player.firstName} {sp.player.lastName}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSelectCell(currentSpotIndex, idx);
+                        setShowPlayerPicker(false);
+                      }}
+                      className={`flex-1 min-w-0 flex items-center gap-3 px-3 py-3 text-left active:scale-[0.98] transition-all ${
+                        isStopped ? 'opacity-55' : ''
+                      }`}
+                    >
+                      <span className="font-mono text-xs font-bold text-[rgba(245,241,232,0.45)] w-4 shrink-0">
+                        {idx + 1}
                       </span>
-                      <span className="block font-mono text-[10px] text-[rgba(245,241,232,0.5)]">
-                        {doneCount}/{spotCount} spots · {totals[sp.id] ?? 0} pts
+                      {sp.player.photo ? (
+                        <img src={sp.player.photo} alt="" className="w-9 h-9 shrink-0 rounded-full object-cover" />
+                      ) : (
+                        <div
+                          className="w-9 h-9 shrink-0 rounded-full flex items-center justify-center text-[11px] font-bold text-[#0A1628]"
+                          style={{ backgroundColor: sp.player.avatar }}
+                        >
+                          {sp.player.firstName[0]}{sp.player.lastName[0]}
+                        </div>
+                      )}
+                      <span className="flex-1 min-w-0">
+                        <span className={`block text-sm font-bold truncate ${isCurrent ? 'text-[#00BFFF]' : 'text-[#F5F1E8]'}`}>
+                          {sp.player.firstName} {sp.player.lastName}
+                        </span>
+                        <span className="block font-mono text-[10px] text-[rgba(245,241,232,0.5)]">
+                          {doneCount}/{spotCount} spots · {totals[sp.id] ?? 0} pts
+                        </span>
                       </span>
-                    </span>
-                    {doneHere && atSpot ? (
-                      <span className="shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg bg-[rgba(34,197,94,0.12)] font-mono text-xs font-bold text-[#22C55E]">
-                        <Check size={12} />
-                        {atSpot.points} pts
-                      </span>
-                    ) : (
-                      <span className="shrink-0 px-2 py-1 rounded-lg bg-[rgba(0,191,255,0.1)] font-mono text-[10px] font-bold uppercase tracking-wider text-[#00BFFF]">
-                        {isCurrent ? 'En cours' : 'À tirer'}
-                      </span>
-                    )}
-                  </button>
+                      {doneHere && atSpot ? (
+                        <span className="shrink-0 flex items-center gap-1 px-2 py-1 rounded-lg bg-[rgba(34,197,94,0.12)] font-mono text-xs font-bold text-[#22C55E]">
+                          <Check size={12} />
+                          {atSpot.points} pts
+                        </span>
+                      ) : isStopped ? (
+                        <span className="shrink-0 px-2 py-1 rounded-lg bg-[rgba(239,68,68,0.12)] font-mono text-[10px] font-bold uppercase tracking-wider text-red-400">
+                          Arrêté
+                        </span>
+                      ) : (
+                        <span className="shrink-0 px-2 py-1 rounded-lg bg-[rgba(0,191,255,0.1)] font-mono text-[10px] font-bold uppercase tracking-wider text-[#00BFFF]">
+                          {isCurrent ? 'En cours' : 'À tirer'}
+                        </span>
+                      )}
+                    </button>
+
+                    {/* Arrêter le joueur (blessure, départ) ou le faire reprendre */}
+                    <button
+                      type="button"
+                      onClick={() => (isStopped ? handleToggleStop(sp.id) : setConfirmStopId(sp.id))}
+                      title={isStopped ? 'Remettre dans la rotation' : 'Arrêter (blessé) ou retirer (absent)'}
+                      className={`shrink-0 w-14 flex flex-col items-center justify-center gap-0.5 border-l text-[9px] font-bold uppercase tracking-wide active:scale-95 transition-all ${
+                        isStopped
+                          ? 'border-[rgba(34,197,94,0.2)] text-[#22C55E] hover:bg-[rgba(34,197,94,0.08)]'
+                          : 'border-[rgba(245,241,232,0.08)] text-[rgba(245,241,232,0.5)] hover:text-red-400 hover:bg-[rgba(239,68,68,0.08)]'
+                      }`}
+                      aria-label={isStopped
+                        ? `Faire reprendre ${sp.player.firstName}`
+                        : `Arrêter ${sp.player.firstName} pour cette séance`}
+                    >
+                      {isStopped ? <Play size={16} /> : <UserX size={16} />}
+                      <span>{isStopped ? 'Reprendre' : 'Sortir'}</span>
+                    </button>
+                  </div>
                 );
               })}
+            </div>
+
+            {/* ---- Ajouter un joueur en cours de séance ---- */}
+            <div className="shrink-0 px-4 py-3 border-t border-[rgba(0,191,255,0.12)]">
+              {!addOpen ? (
+                <button
+                  type="button"
+                  onClick={openAddPlayer}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl border border-dashed border-[rgba(0,191,255,0.35)] text-[#00BFFF] text-sm font-bold hover:bg-[rgba(0,191,255,0.06)] active:scale-[0.98] transition-all"
+                >
+                  <UserPlus size={16} />
+                  <span>Ajouter un joueur</span>
+                </button>
+              ) : (
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-[rgba(245,241,232,0.6)]">
+                      Ajouter{hasGroups ? ' dans le groupe' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setAddOpen(false)}
+                      className="text-xs font-bold text-[rgba(245,241,232,0.6)] px-2 py-1"
+                    >
+                      Fermer
+                    </button>
+                  </div>
+                  {hasGroups && (
+                    <div className="flex gap-1.5 mb-2">
+                      {groupKeys.map((key) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setAddGroup(key)}
+                          className={`flex-1 py-1.5 rounded-lg text-xs font-extrabold transition-all ${
+                            (addGroup ?? activeGroup) === key
+                              ? 'bg-[#00BFFF] text-[#0A1628]'
+                              : 'bg-[rgba(0,191,255,0.08)] text-[#00BFFF]'
+                          }`}
+                        >
+                          {key}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {addError && <p className="text-xs text-red-400 mb-2">{addError}</p>}
+                  <div className="max-h-[30dvh] scroll-area space-y-1.5">
+                    {clubPlayers === null ? (
+                      <p className="text-xs text-[rgba(245,241,232,0.5)] py-2 text-center">Chargement…</p>
+                    ) : availablePlayers.length === 0 ? (
+                      <p className="text-xs text-[rgba(245,241,232,0.5)] py-2 text-center">
+                        Tous les joueurs du club sont déjà dans la séance.
+                      </p>
+                    ) : (
+                      availablePlayers.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          disabled={addingId !== null}
+                          onClick={() => addPlayer(p.id)}
+                          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg bg-[rgba(0,191,255,0.04)] border border-[rgba(0,191,255,0.12)] text-left disabled:opacity-50 active:scale-[0.98] transition-all"
+                        >
+                          {p.photo ? (
+                            <img src={p.photo} alt="" className="w-7 h-7 shrink-0 rounded-full object-cover" />
+                          ) : (
+                            <div
+                              className="w-7 h-7 shrink-0 rounded-full flex items-center justify-center text-[10px] font-bold text-[#0A1628]"
+                              style={{ backgroundColor: p.avatar }}
+                            >
+                              {p.firstName[0]}{p.lastName[0]}
+                            </div>
+                          )}
+                          <span className="flex-1 min-w-0 text-sm font-bold text-[#F5F1E8] truncate">
+                            {p.firstName} {p.lastName}
+                          </span>
+                          {addingId === p.id ? (
+                            <RefreshCw size={14} className="shrink-0 animate-spin text-[#00BFFF]" />
+                          ) : (
+                            <UserPlus size={14} className="shrink-0 text-[#00BFFF]" />
+                          )}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             <p className="shrink-0 px-5 py-3 border-t border-[rgba(0,191,255,0.08)] text-xs text-[rgba(245,241,232,0.6)] leading-relaxed">
               <Pencil size={12} className="inline -mt-0.5 mr-1 text-[#FFB400]" />
               Pour corriger une erreur, choisissez le joueur, puis touchez le spot sur le terrain.
+              Un joueur absent, blessé ou parti ? « Sortir ».
             </p>
           </div>
         </div>
@@ -1404,7 +1802,7 @@ export default function SessionPage() {
               <div className="w-14 h-14 mx-auto mb-3 rounded-full bg-[rgba(34,197,94,0.15)] flex items-center justify-center">
                 <Flag size={26} className="text-[#22C55E]" />
               </div>
-              <h2 className="text-xl font-bold text-[#F5F1E8]">Tous les spots sont saisis</h2>
+              <h2 className="text-xl font-bold text-[#F5F1E8]">Plus aucun spot à tirer</h2>
               <p className="text-sm text-[rgba(245,241,232,0.6)] mt-1">
                 Une erreur à corriger avant de clôturer ? Vous pouvez encore revenir sur n&apos;importe quel spot.
               </p>

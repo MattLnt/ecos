@@ -37,7 +37,26 @@ export interface SpotDeleteOp {
   spotNum: number;
 }
 
-export type SpotOp = SpotSaveOp | SpotDeleteOp;
+/**
+ * Arrêt d'un joueur en cours de séance, ou sa reprise. Il passe par la même
+ * file que les tirs : décidé au bord du terrain, il ne doit pas se perdre
+ * faute de réseau.
+ */
+export interface PlayerStopOp {
+  kind: 'stop';
+  sessionId: string;
+  sessionPlayerId: string;
+  stopped: boolean;
+}
+
+/** Retrait d'un joueur de la séance (absent) : lui et ses spots disparaissent. */
+export interface PlayerRemoveOp {
+  kind: 'remove';
+  sessionId: string;
+  sessionPlayerId: string;
+}
+
+export type SpotOp = SpotSaveOp | SpotDeleteOp | PlayerStopOp | PlayerRemoveOp;
 
 type Entry = SpotOp & Stamped & { queuedAt: number; attempts: number };
 
@@ -64,6 +83,9 @@ const listeners = new Set<() => void>();
  * se remplacer dans la file, pas s'empiler. Seule la dernière compte.
  */
 function keyOf(op: SpotOp): string {
+  // Arrêter puis reprendre le même joueur : seule la dernière décision compte.
+  if (op.kind === 'stop') return `${op.sessionPlayerId}:stop`;
+  if (op.kind === 'remove') return `${op.sessionPlayerId}:remove`;
   return `${op.sessionPlayerId}:${op.spotNum}`;
 }
 
@@ -109,6 +131,26 @@ function scheduleRetry(attempts: number): void {
 }
 
 async function send(entry: Entry): Promise<Response> {
+  if (entry.kind === 'remove') {
+    return fetch(`/api/sessions/${entry.sessionId}/players`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionPlayerId: entry.sessionPlayerId }),
+    });
+  }
+
+  if (entry.kind === 'stop') {
+    return fetch(`/api/sessions/${entry.sessionId}/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionPlayerId: entry.sessionPlayerId,
+        stopped: entry.stopped,
+        stoppedAt: entry.recordedAt,
+      }),
+    });
+  }
+
   const url = `/api/sessions/${entry.sessionId}/spot-result`;
 
   if (entry.kind === 'delete') {
@@ -214,6 +256,10 @@ export function enqueueSpotOp(op: SpotOp): void {
   const key = keyOf(op);
   const now = new Date();
   queue = queue.filter((entry) => keyOf(entry) !== key);
+  // Un joueur retiré : ses saisies encore en attente n'ont plus lieu d'être.
+  if (op.kind === 'remove') {
+    queue = queue.filter((entry) => entry.sessionPlayerId !== op.sessionPlayerId);
+  }
   /*
     L'heure est figée ici, au moment du tir, et non à l'envoi : hors réseau,
     une séance entière pourrait partir d'un bloc une heure plus tard et

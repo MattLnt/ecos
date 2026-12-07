@@ -25,6 +25,16 @@ export function isFilled(scores: ScoreBook, sp: Keyed | undefined, spot: Keyed |
   return score?.makes != null && score?.ftMakes != null;
 }
 
+/** Joueurs arrêtés en cours de séance : leurs cases vides ne sont plus à tirer. */
+export type StoppedSet = ReadonlySet<string>;
+
+const NONE: StoppedSet = new Set();
+
+/** Case qui reste à tirer : vide, et son joueur est toujours en jeu. */
+export function isOpen(scores: ScoreBook, sp: Keyed | undefined, spot: Keyed | undefined, stopped: StoppedSet = NONE) {
+  return !!sp && !!spot && !stopped.has(sp.id) && !isFilled(scores, sp, spot);
+}
+
 /**
  * Première case vide après `from`, dans l'ordre de la rotation (tout le
  * groupe au spot 1, puis au spot 2…), en repartant du début si besoin.
@@ -37,7 +47,8 @@ export function nextEmptyCell(
   players: Keyed[],
   spots: Keyed[],
   scores: ScoreBook,
-  from: Cell
+  from: Cell,
+  stopped: StoppedSet = NONE
 ): Cell | null {
   const total = spots.length * players.length;
   if (total === 0) return null;
@@ -46,11 +57,12 @@ export function nextEmptyCell(
   for (let step = 1; step <= total; step += 1) {
     const i = (start + step) % total;
     const cell = { spotIndex: Math.floor(i / players.length), playerIndex: i % players.length };
-    if (!isFilled(scores, players[cell.playerIndex], spots[cell.spotIndex])) return cell;
+    if (isOpen(scores, players[cell.playerIndex], spots[cell.spotIndex], stopped)) return cell;
   }
   return null;
 }
 
-export function isGroupComplete(players: Keyed[], spots: Keyed[], scores: ScoreBook) {
-  return players.length > 0 && players.every((sp) => spots.every((spot) => isFilled(scores, sp, spot)));
+/** Plus rien à tirer : chaque joueur a tout tiré, ou a été arrêté. */
+export function isGroupComplete(players: Keyed[], spots: Keyed[], scores: ScoreBook, stopped: StoppedSet = NONE) {
+  return players.length > 0 && players.every((sp) => spots.every((spot) => !isOpen(scores, sp, spot, stopped)));
 }
